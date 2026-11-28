@@ -202,7 +202,12 @@ final class AskAIService: ObservableObject {
             )
 
             if turn.toolCalls.isEmpty {
-                await MainActor.run { self.finishSuccessfulAnswer() }
+                await MainActor.run {
+                    if turn.content.isEmpty, self.answer.isEmpty {
+                        self.errorMessage = "The model returned an empty response."
+                    }
+                    self.finishSuccessfulAnswer()
+                }
                 return
             }
 
@@ -231,7 +236,7 @@ final class AskAIService: ObservableObject {
 
         // Final pass without tools if we hit the round limit mid-search.
         await MainActor.run { self.statusText = "Thinking…" }
-        _ = try await streamTurn(
+        let finalTurn = try await streamTurn(
             url: url,
             apiKey: apiKey,
             model: model,
@@ -239,7 +244,12 @@ final class AskAIService: ObservableObject {
             tools: nil,
             sessionID: sessionID
         )
-        await MainActor.run { self.finishSuccessfulAnswer() }
+        await MainActor.run {
+            if finalTurn.content.isEmpty, self.answer.isEmpty {
+                self.errorMessage = "The model kept requesting tools and never answered."
+            }
+            self.finishSuccessfulAnswer()
+        }
     }
 
     private func executeToolCall(_ call: ToolCall, tavilyAPIKey: String?) async throws -> String {
@@ -351,8 +361,9 @@ final class AskAIService: ObservableObject {
                 turn.content += content
                 // Only show streamed text when we're not accumulating tool calls.
                 if pendingTools.isEmpty {
+                    let visible = Self.visibleText(turn.content, streaming: true)
                     await MainActor.run {
-                        self.answer += content
+                        self.answer = visible
                     }
                 }
             }
@@ -386,7 +397,79 @@ final class AskAIService: ObservableObject {
                 return ToolCall(id: id, name: name, arguments: value.arguments)
             }
 
+        // Some models (DeepSeek V3.2+/V4) sometimes emit tool calls as DSML markup in the
+        // text instead of structured tool_calls when the gateway doesn't convert them.
+        if Self.dsmlStartRange(in: turn.content) != nil {
+            let visible = Self.visibleText(turn.content, streaming: false)
+            if turn.toolCalls.isEmpty, tools != nil {
+                turn.toolCalls = Self.parseDSMLToolCalls(turn.content)
+            }
+            turn.content = visible
+            if pendingTools.isEmpty {
+                await MainActor.run { self.answer = visible }
+            }
+        }
+
         return turn
+    }
+
+    // MARK: - DSML fallback
+
+    /// Matches the start of a DeepSeek DSML tag, e.g. `<｜DSML｜function_calls>`.
+    private static let dsmlTagPrefix = #"<\s*/?\s*[|｜]\s*DSML\s*[|｜]"#
+
+    private static func dsmlStartRange(in text: String) -> Range<String.Index>? {
+        text.range(of: dsmlTagPrefix, options: .regularExpression)
+    }
+
+    /// Text that should be shown to the user: everything before any DSML markup.
+    /// While streaming, also hides a trailing `<…` that may be the start of a DSML tag.
+    private static func visibleText(_ text: String, streaming: Bool) -> String {
+        var visible = text
+        if let range = dsmlStartRange(in: visible) {
+            visible = String(visible[..<range.lowerBound])
+        } else if streaming,
+                  let lastOpen = visible.lastIndex(of: "<"),
+                  !visible[lastOpen...].contains(">"),
+                  visible.distance(from: lastOpen, to: visible.endIndex) <= 12 {
+            visible = String(visible[..<lastOpen])
+        }
+        return streaming ? visible : visible.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func parseDSMLToolCalls(_ text: String) -> [ToolCall] {
+        let bar = #"\s*[|｜]\s*DSML\s*[|｜]\s*"#
+        let invokePattern = "<\(bar)invoke\\s+name\\s*=\\s*\"([^\"]+)\"\\s*>(.*?)<\\s*/\(bar)invoke\\s*>"
+        let paramPattern = "<\(bar)parameter\\s+name\\s*=\\s*\"([^\"]+)\"(?:\\s+string\\s*=\\s*\"(true|false)\")?\\s*>(.*?)<\\s*/\(bar)parameter\\s*>"
+        guard let invokeRegex = try? NSRegularExpression(pattern: invokePattern, options: [.dotMatchesLineSeparators]),
+              let paramRegex = try? NSRegularExpression(pattern: paramPattern, options: [.dotMatchesLineSeparators])
+        else { return [] }
+
+        let ns = text as NSString
+        return invokeRegex.matches(in: text, range: NSRange(location: 0, length: ns.length)).compactMap { match in
+            let name = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+            let body = ns.substring(with: match.range(at: 2))
+            let bodyNS = body as NSString
+            var arguments: [String: Any] = [:]
+            for param in paramRegex.matches(in: body, range: NSRange(location: 0, length: bodyNS.length)) {
+                let key = bodyNS.substring(with: param.range(at: 1))
+                let isString = param.range(at: 2).location == NSNotFound
+                    || bodyNS.substring(with: param.range(at: 2)) == "true"
+                let raw = bodyNS.substring(with: param.range(at: 3))
+                if !isString,
+                   let data = raw.data(using: .utf8),
+                   let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+                    arguments[key] = value
+                } else {
+                    arguments[key] = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            guard !name.isEmpty,
+                  let data = try? JSONSerialization.data(withJSONObject: arguments),
+                  let json = String(data: data, encoding: .utf8)
+            else { return nil }
+            return ToolCall(id: "call_\(UUID().uuidString)", name: name, arguments: json)
+        }
     }
 
     // MARK: - Provider-specific headers
